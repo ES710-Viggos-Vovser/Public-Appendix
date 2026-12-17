@@ -1,0 +1,5 @@
+sionna==2.2.0
+sionna-rt==2.2.0
+numpy==2.5.3
+scipy==1.18.1
+shapely==2.1.2
