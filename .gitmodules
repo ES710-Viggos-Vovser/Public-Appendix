@@ -1,0 +1,6 @@
+[submodule "Baenkeren"]
+	path = Baenkeren
+	url = https://github.com/ES710-Viggos-Vovser/Baenkeren.git
+[submodule "Project_API"]
+	path = Project_API
+	url = https://github.com/ES710-Viggos-Vovser/Project_API.git
