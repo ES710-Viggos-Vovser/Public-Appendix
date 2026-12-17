@@ -1,29 +1,12 @@
 # Public-Appendix
 
-Appendix for the ES710 project report, containing the simulation testbench, live measurement/visualization APIs, and the CIR-based trilateration implementation.
+Appendix for the ES710 project report containing the virtual propagation testbench, live hardware APIs, trilateration baseline, and localization models.
 
-## Included Modules
+## Repository Overview
 
-### `Baenkeren/` — Sionna Ray-Tracing Testbench
-`Baenkeren` is the project's virtual propagation simulator and testbench built on NVIDIA Sionna RT.
-
-**What it provides:**
-- **3D Room Scenes & Definitions:** Blender-exported room meshes (`Test_scene/`, `Updated_scene/`, `Room_extended/`) and a centralized `RoomDefinition` (`Room_definition.py`) specifying geometry, obstacles, anchor coordinates, carrier frequency, and material properties.
-- **Single- and Multi-TX Ray Tracing (`Bench.py`):** Exposes the `Baenkeren` interface class for placing one or multiple transmitters (`set_pos`, `sample_random_positions`) and running batched ray tracing in a single call.
-- **Channel & Path Outputs:** Generates sampled UWB Channel Impulse Responses (`get_cir`, `get_cir_noise` with configurable AWGN/phase), sorted multipath taps (`get_tau_alpha`), raw Sionna `Paths` objects (`get_paths`), channel estimates (`get_H_est`, `get_H_noise`), and Line-of-Sight (LOS) masks (`get_los`).
-- **Dataset Generation & Validation:** Includes parallel dataset generation scripts (`generate_data.py`, `generate_data_parallel.py`) and predefined validation points (`validation_points.json`).
-
-### `Project_API/` — Live MQTT CIR & 3D Plotter API
-`Project_API` provides lightweight Python interfaces for streaming live UWB hardware measurements and visualizing results in real time.
-
-**What it provides:**
-- **Live CIR & Trilateration Stream (`cir_api.py`):** Connects to the project MQTT broker in a background thread and exposes:
-  - `get_cir(align=True, wait=2.0)` — returns the latest `(4, 300)` `complex64` CIR array across all anchors, optionally aligned in the frequency domain with fractional-sample precision so the first-path index matches the measured Time-of-Flight (ToF).
-  - `get_trilat(wait=2.0)` — returns the latest `[x, y, z]` position estimate published on `computed/trilat/position`.
-- **Real-Time 3D Plotter Client (`plotter_api.py`):** Sends live 3D coordinates (`send_xyz`) and CIR waveforms (`send_cir`) as JSON payloads over UDP to the 3D Plotter dashboard.
-
-### `Trilateration/trilat.py` — CIR-Based 3D Trilateration
-`Trilateration/trilat.py` implements 3D UWB transmitter localization directly from 4-channel complex CIR measurements:
-1. **Trimmed Rayleigh CFAR (`detect_leading_edge`):** Estimates the noise floor from the CIR tail window while trimming upper-tail outliers (late multipath taps), computes a Rayleigh CFAR threshold for a target false-alarm probability (`pfa`), confirms the leading edge over consecutive samples, and refines the arrival index via first-local-peak Constant Fraction Discrimination (CFD) with sub-sample linear interpolation.
-2. **3D Position Estimation (`cir_trilateration`):** Converts the four sub-sample arrival indices into ToF distances and solves a bounded Trust-Region Reflective (`trf`) nonlinear least-squares problem to estimate `[x, y, z]`.
-3. **Residual Filtering (`get_best_residuals`):** Utility for computing Euclidean localization residuals against ground-truth positions and selecting the `n_best` lowest-error estimates per measurement point.
+- **`Baenkeren/`** — Sionna RT ray-tracing testbench (`Bench.py`, `Scene.py`, `Room_definition.py`) with 3D room scenes (`Test_scene/`, `Updated_scene/`, `Room_extended/`) for simulating single- and multi-TX UWB CIRs, path taps, and datasets (`generate_data.py`, `generate_data_parallel.py`).
+- **`Project_API/`** — Lightweight Python APIs for live UWB measurements over MQTT (`cir_api.py`: fractional-sample ToF-aligned `get_cir` and `get_trilat`) and real-time 3D visualization over UDP (`plotter_api.py`: `send_xyz`, `send_cir`).
+- **`Trilateration/`** — CIR-based 3D trilateration (`trilat.py`) using trimmed Rayleigh CFAR leading-edge detection with first-peak CFD/sub-sample interpolation and bounded `trf` nonlinear least-squares to estimate `[x, y, z]`.
+- **`Feature_engineering/`** — Feature-based localization pipeline with PDP/delay feature extraction (`feature_extraction.py`), an MLP error estimator evaluated on real field points (`Test_FE_field_points.py`, `model/`), and a parallel DIRECT optimizer baseline (`Optimizer_real_pos.py`).
+- **`featureless_cnn/`** — Featureless 2D CNN/CNN-GRU position error corrector (`featureless_cnn_model_def`, `featureless_cnn_model.pth`) and closed-loop evaluation script on real CIR measurements (`featurless_cnn_eval_real_testset`).
+- **`multi-sampling/`** — 1D ResNet position corrector (`multiSamplemodel_def.py`, `multiSample_cir_position_corrector_1d_8h.pth`) that combines one measured CIR with seven simulated neighborhood CIRs in a closed-loop evaluator (`multiSample_closed_loop_testeren.py`).
