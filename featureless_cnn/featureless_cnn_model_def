@@ -1,0 +1,362 @@
+import torch
+import torch.nn as nn
+
+
+
+###############
+# CNN -> GRU.  --- Maskine kan huske
+##############
+class CNNGRUDeltaCorrector(nn.Module):
+    """2D CNN -> (CNN features + CNN gæt + forrige delta_p) -> let GRU residual -> Delta p."""
+
+    def __init__(
+        self,
+        in_channels=4,
+        hidden_size=32,
+        num_layers=1,
+        dropout=0.2,
+        residual_scale=0.35,
+    ):
+        super().__init__()
+        self.residual_scale = residual_scale
+
+        self.stem = nn.Sequential(
+            nn.Conv2d(in_channels, 96, kernel_size=3, padding=1),
+            nn.BatchNorm2d(96),
+            nn.ReLU(),
+        )
+        self.layer1 = nn.Sequential(
+            nn.Conv2d(96, 96, kernel_size=3, padding=1),
+            nn.BatchNorm2d(96),
+            nn.ReLU(),
+            nn.MaxPool2d(kernel_size=(2, 1), stride=(2, 1)),
+        )
+        self.layer2 = nn.Sequential(
+            nn.Conv2d(96, 96, kernel_size=3, padding=1),
+            nn.BatchNorm2d(96),
+            nn.ReLU(),
+            nn.MaxPool2d(kernel_size=(2, 1), stride=(2, 1)),
+        )
+        self.layer3 = nn.Sequential(
+            nn.Conv2d(96, 192, kernel_size=3, padding=1),
+            nn.BatchNorm2d(192),
+            nn.ReLU(),
+            nn.AdaptiveAvgPool2d((1, 1)),
+        )
+
+        # Direkte 3D-korrektion fra CNN-features (192 -> 3)
+        self.cnn_head = nn.Sequential(
+            nn.Linear(192, 64),
+            nn.ReLU(),
+            nn.Linear(64, 3),
+        )
+
+        # GRU ser [192 CNN-features, 3 cnn_preds, 3 forrige delta_p] = 198
+        self.gru = nn.GRU(
+            input_size=192 + 3 + 3,
+            hidden_size=hidden_size,
+            num_layers=num_layers,
+            batch_first=True,
+            dropout=dropout if num_layers > 1 else 0.0,
+        )
+
+        # Gætter en tidsmæssig korrektion/justering oven på cnn_preds
+        self.out_head = nn.Sequential(
+            nn.Linear(hidden_size, 64),
+            nn.ReLU(),
+            nn.Dropout(dropout),
+            nn.Linear(64, 3),
+        )
+
+    def forward(self, x, h=None, prev_delta=None):
+        # x shape: (B, T, C, H, W) -> (B, T, 4, 300, 4)
+        B, T, C, H, W = x.shape
+        x_flat = x.reshape(B * T, C, H, W)
+
+        f = self.stem(x_flat)
+        f = self.layer1(f)
+        f = self.layer2(f)
+        f = self.layer3(f)
+        feats = f.reshape(B, T, 192)       # (B, T, 192)
+        cnn_preds = self.cnn_head(feats)   # (B, T, 3)
+
+        gru_outputs = []
+        h_curr = h
+        curr_prev = (
+            prev_delta.to(device=x.device, dtype=x.dtype)
+            if prev_delta is not None
+            else torch.zeros((B, 3), device=x.device, dtype=x.dtype)
+        )
+
+        for t in range(T):
+            step_in = torch.cat(
+                [feats[:, t, :], cnn_preds[:, t, :], curr_prev], dim=-1
+            ).unsqueeze(1)  # (B, 1, 198)
+            out_t, h_curr = self.gru(step_in, h_curr)
+            residual_t = self.out_head(out_t.squeeze(1))
+            delta_t = cnn_preds[:, t, :] + self.residual_scale * residual_t
+            gru_outputs.append(delta_t)
+            curr_prev = delta_t.detach()
+
+        delta_p_seq = torch.stack(gru_outputs, dim=1)  # (B, T, 3)
+        return delta_p_seq, h_curr, cnn_preds
+
+############
+# 2D CNN. Klassisk. Virker.
+#############
+class CIRPositionCorrectorCNN2D(nn.Module):
+    """Rent 2D CNN til CIR-data med gradvis nedskalering langs tidsaksen."""
+    def __init__(self, in_channels=4):
+        super().__init__()
+
+        self.stem = nn.Sequential(
+            nn.Conv2d(in_channels, 96, kernel_size=3, padding=1),
+            #nn.Conv2d(in_channels, 64, kernel_size=3, padding=1),
+            nn.BatchNorm2d(96),
+            #nn.BatchNorm2d(64),
+            nn.ReLU()
+        )
+
+        # Lag 1: Ekstra konvolution + moderat pooling langs tidsaksen (300 -> 150)
+        self.layer1 = nn.Sequential(
+            nn.Conv2d(96, 96, kernel_size=3, padding=1),
+            nn.BatchNorm2d(96),
+            nn.ReLU(),
+            nn.MaxPool2d(kernel_size=(2, 1), stride=(2, 1))
+        )
+
+        # Lag 2: Videre feature-ekstraktion + pooling langs tidsaksen (150 -> 75)
+        self.layer2 = nn.Sequential(
+            nn.Conv2d(96, 96, kernel_size=3, padding=1),
+            nn.BatchNorm2d(96),
+            nn.ReLU(),
+            nn.MaxPool2d(kernel_size=(2, 1), stride=(2, 1))
+        )
+
+        # Lag 3: Udvider til 192 kanaler inden global pooling
+        self.layer3 = nn.Sequential(
+            nn.Conv2d(96, 192, kernel_size=3, padding=1),
+            nn.BatchNorm2d(192),
+            nn.ReLU(),
+            nn.AdaptiveAvgPool2d((1, 1))
+        )
+
+        self.regressor = nn.Sequential(
+            nn.Linear(192, 96),
+            nn.ReLU(),
+            nn.Dropout(0.35),
+            nn.Linear(96, 3)
+        )
+
+    def forward(self, x):
+        x = self.stem(x)
+        x = self.layer1(x)
+        x = self.layer2(x)
+        x = self.layer3(x)
+        x = torch.flatten(x, 1)
+        return self.regressor(x)
+
+
+# class CIRPositionCorrectorCNN2D(nn.Module):
+#     """2D CNN til CIR-data med dilated temporal convolutions og learned temporal attention,
+#     så netværket selv undertrykker støj i sene taps (100-300) og bevarer anker-information.
+#     """
+#     def __init__(self, in_channels: int = 4, num_anchors: int = 4):
+#         super().__init__()
+
+#         # Stem: Lokal tids- og anker-ekstraktion (B, C, 300, 4) -> (B, 64, 300, 4)
+#         self.stem = nn.Sequential(
+#             nn.Conv2d(in_channels, 64, kernel_size=(5, 3), padding=(2, 1), bias=False),
+#             nn.BatchNorm2d(64),
+#             nn.LeakyReLU(0.1, inplace=True),
+#         )
+
+#         # Lag 1: Dilated conv langs tidsaksen (synsfelt udvides) + pooling (300 -> 150)
+#         self.layer1 = nn.Sequential(
+#             nn.Conv2d(64, 96, kernel_size=(3, 3), padding=(2, 1), dilation=(2, 1), bias=False),
+#             nn.BatchNorm2d(96),
+#             nn.LeakyReLU(0.1, inplace=True),
+#             nn.MaxPool2d(kernel_size=(2, 1), stride=(2, 1)),
+#         )
+
+#         # Lag 2: Større dilation langs tidsaksen (fanger peaks ved 1.5m offset) + pooling (150 -> 75)
+#         self.layer2 = nn.Sequential(
+#             nn.Conv2d(96, 128, kernel_size=(3, 3), padding=(4, 1), dilation=(4, 1), bias=False),
+#             nn.BatchNorm2d(128),
+#             nn.LeakyReLU(0.1, inplace=True),
+#             nn.MaxPool2d(kernel_size=(2, 1), stride=(2, 1)),
+#         )
+
+#         # Lag 3: Dyb feature-ekstraktion (B, 192, 75, 4)
+#         self.layer3 = nn.Sequential(
+#             nn.Conv2d(128, 192, kernel_size=(3, 3), padding=(1, 1), bias=False),
+#             nn.BatchNorm2d(192),
+#             nn.LeakyReLU(0.1, inplace=True),
+#         )
+
+#         # Temporal Attention Gate: Lærer en vægt [0, 1] pr. tids-bin og anker (B, 1, 75, 4)
+#         # Gør at netværket selv kan sætte taps 100-300 til ~0 uden manuel cropping
+#         self.temporal_attention = nn.Sequential(
+#             nn.Conv2d(192, 32, kernel_size=1),
+#             nn.LeakyReLU(0.1, inplace=True),
+#             nn.Conv2d(32, 1, kernel_size=1),
+#             nn.Sigmoid(),
+#         )
+
+#         # Bevar de 4 ankre separat (192 * 4 = 768 features) i stedet for at midle dem sammen
+#         self.regressor = nn.Sequential(
+#             nn.Linear(192 * num_anchors, 256),
+#             nn.LeakyReLU(0.1, inplace=True),
+#             nn.Dropout(0.35),
+#             nn.Linear(256, 64),
+#             nn.LeakyReLU(0.1, inplace=True),
+#             nn.Linear(64, 3),
+#         )
+
+#     def forward(self, x: torch.Tensor) -> torch.Tensor:
+#         x = self.stem(x)
+#         x = self.layer1(x)
+#         x = self.layer2(x)
+#         feat = self.layer3(x)                       # (B, 192, 75, 4)
+
+#         attn = self.temporal_attention(feat)        # (B, 1, 75, 4)
+#         # Vægtet sum over tidsaksen (normaliseret så skalaen er stabil)
+#         weighted = (feat * attn).sum(dim=2) / (attn.sum(dim=2) + 1e-6)  # (B, 192, 4)
+
+#         out = torch.flatten(weighted, 1)            # (B, 768)
+#         return self.regressor(out)
+
+
+
+
+#####################
+# 2D Resnet CNN. Bruges ikke længere, men har været byggeklods for hvor vi er nu
+######################
+class ResidualBlock2D(nn.Module):
+    """En standard residuale blok til 2D Convolution."""
+    def __init__(self, channels):
+        super().__init__()
+        self.block = nn.Sequential(
+            nn.Conv2d(channels, channels, kernel_size=3, padding=1),
+            nn.BatchNorm2d(channels),
+            nn.ReLU(),
+            nn.Conv2d(channels, channels, kernel_size=3, padding=1),
+            nn.BatchNorm2d(channels)
+        )
+    def forward(self, x):
+        return x + self.block(x)
+class CIRPositionCorrectorResNet2D(nn.Module):
+    """Optimeret 2D ResNet til CIR-data med bedre bevarelse af tidsopløsning."""
+    def __init__(self, in_channels=4):
+        super().__init__()
+        
+        # Øget fra 64 til 96 kanaler for at give modellen større repræsentationskapacitet
+        self.stem = nn.Sequential(
+            nn.Conv2d(in_channels, 96, kernel_size=3, padding=1),
+            nn.BatchNorm2d(96),
+            nn.ReLU()
+        )
+        
+        # Lag 1: Bevarer tidsopløsning bedre ved at undgå for aggressiv pooling på tidsaksen
+        self.layer1 = nn.Sequential(
+            ResidualBlock2D(96),
+            nn.MaxPool2d(kernel_size=(2, 1), stride=(2, 1)) # Halverer kun tidsaksen moderat (300 -> 150)
+        )
+        
+        self.layer2 = nn.Sequential(
+            ResidualBlock2D(96),
+            nn.MaxPool2d(kernel_size=(2, 1), stride=(2, 1)) # 150 -> 75
+        )
+        
+        # Lag 3: Går op til 192 kanaler inden den globale pooling
+        self.layer3 = nn.Sequential(
+            nn.Conv2d(96, 192, kernel_size=3, padding=1),
+            nn.BatchNorm2d(192),
+            nn.ReLU(),
+            nn.AdaptiveAvgPool2d((1, 1))
+            #nn.AdaptiveAvgPool2d((4, 4))
+        )
+        
+        self.regressor = nn.Sequential(
+            nn.Linear(192, 96),
+            #nn.Linear(192 * 4 * 4, 96),  # 3072 -> 96,
+            nn.ReLU(),
+            nn.Dropout(0.30), # Lidt højere dropout for at modvirke overfit på simulationen
+            nn.Linear(96, 3)
+        )
+
+    def forward(self, x):
+        x = self.stem(x)
+        x = self.layer1(x)
+        x = self.layer2(x)
+        x = self.layer3(x)
+        x = torch.flatten(x, 1)
+        return self.regressor(x)
+
+
+###################
+# 1D CNN. Bruges ikke overhovedet.
+###################
+class ResidualBlock1D(nn.Module):
+    """En 1D residual-blok til tids-aksen (taps)."""
+    def __init__(self, channels):
+        super().__init__()
+        self.block = nn.Sequential(
+            nn.Conv1d(channels, channels, kernel_size=3, padding=1),
+            nn.BatchNorm1d(channels),
+            nn.ReLU(),
+            nn.Conv1d(channels, channels, kernel_size=3, padding=1),
+            nn.BatchNorm1d(channels)
+        )
+    def forward(self, x):
+        return x + self.block(x)
+
+class CIRPositionCorrectorResNet1D(nn.Module):
+    """1D ResNet til CIR-data, hvor ankre/kanaler fladpakkes og bearbejdes langs tids-aksen."""
+    def __init__(self, num_anchors=4, in_channels_per_anchor=4, target_taps=300):
+        super().__init__()
+        total_in_channels = num_anchors * in_channels_per_anchor
+        
+        self.stem = nn.Sequential(
+            nn.Conv1d(total_in_channels, 64, kernel_size=3, padding=1),
+            nn.BatchNorm1d(64),
+            nn.ReLU()
+        )
+        self.layer1 = nn.Sequential(
+            ResidualBlock1D(64),
+            nn.MaxPool1d(kernel_size=2, stride=2)
+        )
+        self.layer2 = nn.Sequential(
+            ResidualBlock1D(64),
+            nn.MaxPool1d(kernel_size=2, stride=2)
+        )
+        self.layer3 = nn.Sequential(
+            nn.Conv1d(64, 128, kernel_size=3, padding=1),
+            nn.BatchNorm1d(128),
+            nn.ReLU(),
+            nn.AdaptiveAvgPool1d(1)
+        )
+        self.regressor = nn.Sequential(
+            nn.Linear(128, 64),
+            nn.ReLU(),
+            nn.Dropout(0.1),
+            nn.Linear(64, 3)
+        )
+
+    def forward(self, x):
+        # x har formen [Batch, 4_kanaler, 300_taps, 4_ankre]
+        if x.ndim == 4:
+            b, c, taps, a = x.shape  
+            # Vi vil gerne have formatet [Batch, Channels * Anchors, Taps] -> [Batch, 4 * 4, 300] = [Batch, 16, 300]
+            x = x.permute(0, 1, 3, 2).reshape(b, c * a, taps)
+
+        x = self.stem(x)
+        x = self.layer1(x)
+        x = self.layer2(x)
+        x = self.layer3(x)
+        x = torch.flatten(x, 1)
+        return self.regressor(x)
+
+
+
+

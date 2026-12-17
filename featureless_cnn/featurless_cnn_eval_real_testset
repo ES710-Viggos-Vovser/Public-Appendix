@@ -1,0 +1,139 @@
+import os
+import sys
+import time
+import numpy as np
+import pandas as pd
+import torch
+from tqdm import tqdm
+
+cumshot_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "../.."))
+if cumshot_root not in sys.path:
+    sys.path.insert(0, cumshot_root)
+
+pytorch_dir = os.path.abspath(os.path.dirname(__file__))
+if pytorch_dir not in sys.path:
+    sys.path.insert(0, pytorch_dir)
+
+import Baenkeren.Bench as bn
+from model_def import CIRPositionCorrectorCNN2D
+
+
+def _build_input_tensor(h_real: np.ndarray, h_sim: np.ndarray, device: torch.device) -> torch.Tensor:
+    """Bygger (1, 4, 300, 4) input-tensor ud fra målt h_real og simuleret h_sim."""
+    hr = np.asarray(h_real)
+    hs = np.asarray(h_sim)
+
+    # Sikr at begge arrays har form (T, 4) = (300, 4) og IKKE (4, 300)
+    if hr.ndim == 2 and hr.shape[0] == 4 and hr.shape[1] != 4:
+        hr = hr.T
+    if hs.ndim == 2 and hs.shape[0] == 4 and hs.shape[1] != 4:
+        hs = hs.T
+
+    # Hvis længden N er større end 300 (f.eks. 1000 samples i testsæt), beskærer vi til 300
+    hr = hr[:300, :]
+    hs = hs[:300, :]
+
+    x = np.stack(
+        [np.real(hr), np.imag(hr), np.real(hs), np.imag(hs)],
+        axis=0,
+    ).astype(np.float32)  # (4, 300, 4)
+
+    return torch.from_numpy(x).unsqueeze(0).to(device)  # (1, 4, 300, 4)
+
+
+def run_real_testset_evaluation(
+    model_path: str,
+    testset_path: str = "./Testeren/Test_set.pickle",
+    output_pickle_path: str = "resultat.pickle",
+    gain: float = 0.5,
+    max_gain: float = 0.3,
+    num_steps: int = 20,
+    print_every: int = 1,
+):
+    """Kører lukket-sløjfe evaluering med CIRPositionCorrectorCNN2D på testsættet,
+    hvor hver rækkes `CIR` (4 kanaler) bruges som målt H_real og `P_0` som startgæt.
+    Gemmer `P`, `P_0`, `CIR`, `P_EST` og `T_span` i `output_pickle_path`.
+    """
+    if not os.path.exists(model_path):
+        raise FileNotFoundError(f"Model ikke fundet på: {model_path}")
+    if not os.path.exists(testset_path):
+        raise FileNotFoundError(f"Testsæt ikke fundet på: {testset_path}")
+
+    gain = float(gain)
+    max_gain = float(max_gain) if max_gain is not None else None
+    num_steps = int(num_steps)
+    print_every = max(1, int(print_every))
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    model = CIRPositionCorrectorCNN2D(in_channels=4).to(device)
+    model.load_state_dict(torch.load(model_path, map_location=device))
+    model.eval()
+
+    room = bn.SionnaRoom()
+    room.setup_room()
+
+    source = pd.read_pickle(testset_path)
+    p_est_list = []
+    t_span_list = []
+    start_errs = []
+    final_errs = []
+
+    with torch.no_grad():
+        for idx, (_, row) in enumerate(
+            tqdm(source.iterrows(), total=len(source), desc="Evaluerer testsæt", unit="pkt")
+        ):
+            true_pos = np.asarray(row["P"], dtype=np.float64).reshape(3,)
+            p_0 = np.asarray(row["P_0"], dtype=np.float64).reshape(3,)
+            h_real = np.asarray(row["CIR"])
+
+            start_err = float(np.linalg.norm(p_0 - true_pos))
+
+            start = time.perf_counter()
+            est_pos = p_0.copy()
+
+            for _ in range(num_steps):
+                room.set_pos(est_pos)
+                h_sim = np.asarray(room.get_H_est())
+
+                x_tensor = _build_input_tensor(h_real, h_sim, device)
+                pred_delta = model(x_tensor).cpu().numpy()[0]
+
+                d_norm = np.linalg.norm(pred_delta)
+                if max_gain is not None and d_norm > max_gain:
+                    pred_delta = (pred_delta / d_norm) * max_gain
+
+                est_pos = est_pos + gain * pred_delta
+
+            elapsed = time.perf_counter() - start
+            est_pos = np.asarray(est_pos, dtype=np.float64).reshape(3,)
+            if est_pos.shape != (3,):
+                raise ValueError("P_EST skal være en 3D-vektor med formen (3,)")
+
+            diff_vec = est_pos - true_pos
+            final_err = float(np.linalg.norm(diff_vec))
+
+            p_est_list.append(est_pos)
+            t_span_list.append(float(elapsed))
+            start_errs.append(start_err)
+            final_errs.append(final_err)
+
+            if idx % print_every == 0:
+                tqdm.write(
+                    f"[{idx:03d}] start={np.round(p_0, 2)} | true={np.round(true_pos, 2)} | "
+                    f"est={np.round(est_pos, 2)} | est-true={np.round(diff_vec, 2)} | "
+                    f"fejl: {start_err:.2f}m -> {final_err:.2f}m | tid={elapsed:.2f}s"
+                )
+
+    resultat = pd.DataFrame({
+        "P": source["P"].copy(),
+        "P_0": source["P_0"].copy(),
+        "CIR": source["CIR"].copy(),
+        "P_EST": p_est_list,
+        "T_span": t_span_list,
+    })
+
+    resultat.to_pickle(output_pickle_path)
+    print(f"\nGemte resultater til: {output_pickle_path}")
+    print(f"Gennemsnitlig fejl: {np.mean(start_errs):.3f} m -> {np.mean(final_errs):.3f} m")
+    print(f"Gennemsnitlig tid pr. punkt: {np.mean(t_span_list):.3f} s")
+    return resultat
